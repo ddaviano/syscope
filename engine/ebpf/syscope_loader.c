@@ -103,6 +103,7 @@ static int handle_event(void *ctx, void *data, size_t data_sz) {
 }
 
 int main(int argc, char **argv) {
+    int exit_code = 1;
     __u32 target_pid = 0;
 
     for (int i = 1; i < argc; i++) {
@@ -175,10 +176,11 @@ int main(int argc, char **argv) {
     }
 
     ring_buffer__free(rb);
+    exit_code = 0;
 
 cleanup:
     for (int i = 0; i < nlinks; i++)
         bpf_link__destroy(links[i]);
     bpf_object__close(obj);
-    return 0;
+    return exit_code;
 }

@@ -102,7 +102,7 @@ def trace_ebpf_errors(
         return {"error": f"Binary eBPF loader tidak ditemukan di {EBPF_BIN}"}
 
     duration_sec = max(1, min(duration_sec, 15))
-    cmd = [str(EBPF_BIN), "--errors-only"]
+    cmd = ["sudo", "-n", str(EBPF_BIN), "--errors-only"]
     if pid is not None and pid > 0:
         cmd.extend(["--pid", str(pid)])
     if comm:
@@ -203,7 +203,7 @@ def security_watch(
         return {"error": f"Binary eBPF loader tidak ditemukan di {EBPF_BIN}"}
 
     duration_sec = max(1, min(duration_sec, 15))
-    cmd = [str(EBPF_BIN)]
+    cmd = ["sudo", "-n", str(EBPF_BIN)]
     if comm:
         cmd.extend(["--comm", comm])
 
