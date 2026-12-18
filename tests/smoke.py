@@ -264,6 +264,129 @@ class SyscopeSmokeTests(unittest.TestCase):
                 self.assertEqual(comm_res["count"], 1)
                 self.assertEqual(comm_res["alerts"][0]["severity"], "MEDIUM")
 
+    def test_lineage_and_risk_scoring(self) -> None:
+        events = [
+            json.dumps({
+                "event": "execve",
+                "pid": 1000,
+                "ppid": 1,
+                "uid": 1000,
+                "comm": "bash",
+                "path": "/usr/bin/bash",
+            }),
+            json.dumps({
+                "event": "execve",
+                "pid": 3001,
+                "ppid": 1000,
+                "uid": 1000,
+                "comm": "dropper.sh",
+                "path": "/tmp/dropper.sh",
+            }),
+            json.dumps({
+                "event": "memfd_create",
+                "pid": 3002,
+                "ppid": 3001,
+                "uid": 0,
+                "comm": "python3",
+                "name": "payload",
+            }),
+        ]
+        alerts, scanned, edges = server.security.analyze_security_events_with_context(
+            events,
+            known_edges={("systemd", "bash")},
+        )
+        self.assertEqual(scanned, 3)
+        self.assertEqual(len(alerts), 2)
+        memfd_alert = alerts[1]
+        self.assertIn("bash(1000) -> dropper.sh(3001) -> python3(3002)", memfd_alert["lineage"])
+        self.assertTrue(memfd_alert.get("anomalous_lineage"))
+        self.assertGreaterEqual(memfd_alert["risk_score"], 90)
+        self.assertIn(("bash", "dropper.sh"), edges)
+
+    def test_persistent_allowlist_management(self) -> None:
+        mock_events = "\n".join([
+            json.dumps({
+                "event": "ptrace",
+                "pid": 5001,
+                "ppid": 1000,
+                "uid": 1000,
+                "comm": "gdb",
+                "request": 16,
+                "target_pid": 999,
+            }),
+        ])
+        mock_proc = _make_mock_popen(mock_events)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_db = Path(tmpdir) / "alerts.db"
+            with (
+                patch.object(server, "DB_PATH", new=tmp_db),
+                patch.object(server, "EBPF_BIN", new=Path(__file__)),
+                patch.object(server.subprocess, "Popen", return_value=mock_proc),
+                patch.object(server.time, "sleep", return_value=None),
+            ):
+                add_res = server.manage_allowlist(
+                    action="add", comm="gdb", target="ptrace", reason="local debugger"
+                )
+                self.assertEqual(add_res["status"], "added")
+
+                list_res = server.manage_allowlist(action="list")
+                self.assertGreaterEqual(list_res["count"], 2)
+
+                watch_res = server.security_watch(duration_sec=1)
+                self.assertEqual(watch_res["alert_count"], 0)
+
+                rm_res = server.manage_allowlist(action="remove", comm="gdb", target="ptrace")
+                self.assertEqual(rm_res["deleted_count"], 1)
+
+    def test_guard_command_safe_and_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_db = Path(tmpdir) / "alerts.db"
+            with patch.object(server, "DB_PATH", new=tmp_db):
+                safe_res = server.guard_command(["ls"], block_sensitive=True)
+                self.assertNotIn("error", safe_res)
+                self.assertTrue(safe_res["safe"])
+                self.assertFalse(safe_res["blocked"])
+
+                blocked_res = server.guard_command(
+                    ["cat", "/etc/shadow"], block_sensitive=True
+                )
+                self.assertNotIn("error", blocked_res)
+                self.assertFalse(blocked_res["safe"])
+                self.assertTrue(blocked_res["blocked"])
+                self.assertGreaterEqual(blocked_res["violation_count"], 1)
+
+    def test_system_health_and_proc_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_db = Path(tmpdir) / "alerts.db"
+            with patch.object(server, "DB_PATH", new=tmp_db):
+                health = server.system_health()
+                self.assertIn("capabilities", health)
+                self.assertIn("collector", health)
+                self.assertGreaterEqual(health["allowlist_rule_count"], 1)
+
+        procs = server.collector.proc_snapshot_fallback(limit=5)
+        self.assertGreater(len(procs), 0)
+        self.assertIn("pid", procs[0])
+        self.assertIn("comm", procs[0])
+
+    def test_collector_control_status_and_unavailable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_db = Path(tmpdir) / "alerts.db"
+            with patch.object(server, "DB_PATH", new=tmp_db):
+                st = server.collector_control(action="status")
+                self.assertEqual(st["collector"]["status"], "stopped")
+
+                stop_res = server.collector_control(action="stop")
+                self.assertEqual(stop_res["status"], "already_stopped")
+
+                with patch.object(
+                    server.collector,
+                    "probe_capabilities",
+                    return_value={"ebpf_mode": "unavailable"},
+                ):
+                    start_res = server.collector_control(action="start")
+                    self.assertIn("error", start_res)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1,0 +1,1 @@
+"""syscope MCP server package."""

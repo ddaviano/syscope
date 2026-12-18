@@ -1,235 +1,84 @@
-import errno
+"""syscope MCP Server: hybrid ptrace + eBPF observability, security triage, and guardrails."""
+
 import json
 import signal
-import sqlite3
 import subprocess
 import time
 from collections import Counter
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from pathlib import Path
+
 from mcp.server.mcpserver import MCPServer
+
+from mcp_server import collector, db, security
 
 mcp = MCPServer("syscope")
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 TRACER_BIN = ROOT_DIR / "engine" / "ptrace_tracer"
 EBPF_BIN = ROOT_DIR / "engine" / "ebpf" / "syscope_loader"
-DB_PATH = ROOT_DIR / "data" / "alerts.db"
+DB_PATH = db.DEFAULT_DB_PATH
 
-SENSITIVE_PATHS = (
-    "/etc/shadow",
-    "/etc/gshadow",
-    "/.ssh/",
-    "/.gnupg/",
-    "/.aws/credentials",
-    "/.env",
-)
+SENSITIVE_PATHS = security.SENSITIVE_PATHS
+ALLOWLIST = security.DEFAULT_ALLOWLIST
 
-ALLOWLIST: list[tuple[str, str]] = [
-    ("curl", "/.ssh/known_hosts"),
-]
-
-
-def _is_allowlisted(
-    comm: str,
-    path: str,
-    rules: list[tuple[str, str]] | list[list[str]],
-) -> bool:
-    """Return True if (comm, path) matches any (rule_comm, rule_path) allowlist entry."""
-    for entry in rules:
-        if len(entry) != 2:
-            continue
-        rule_comm, rule_path = entry
-        if (rule_comm == "*" or rule_comm == comm) and rule_path in path:
-            return True
-    return False
-
-
-def analyze_security_events(
-    lines: list[str],
-    max_events: int = 500,
-    allowlist: list[tuple[str, str]] | list[list[str]] | None = None,
-) -> tuple[list[dict], int]:
-    """Parse JSONL eBPF events and return (alerts, total_scanned) applying allowlist."""
-    active_allowlist = ALLOWLIST if allowlist is None else allowlist
-    alerts: list[dict] = []
-    suspicious_pids: set[int] = set()
-    total_scanned = 0
-
-    for line in lines:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            ev = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-
-        if total_scanned >= max_events:
-            break
-        total_scanned += 1
-
-        ev_type = ev.get("event")
-        ev_pid = ev.get("pid", 0)
-        ev_ppid = ev.get("ppid", 0)
-        ev_uid = ev.get("uid")
-        ev_comm = ev.get("comm", "")
-        ev_path = ev.get("path", "")
-
-        alert: dict | None = None
-        if ev_type == "execve" and (ev_path.startswith("/tmp/") or ev_path.startswith("/dev/shm/")):
-            suspicious_pids.add(ev_pid)
-            alert = {
-                "severity": "HIGH",
-                "reason": "execve from writable temp directory",
-                "pid": ev_pid,
-                "ppid": ev_ppid,
-                "comm": ev_comm,
-                "path": ev_path,
-            }
-            if ev.get("argv"):
-                alert["argv"] = ev["argv"]
-        elif ev_type == "openat" and any(s in ev_path for s in SENSITIVE_PATHS):
-            if _is_allowlisted(ev_comm, ev_path, active_allowlist):
-                continue
-            alert = {
-                "severity": "MEDIUM",
-                "reason": "sensitive file access attempt",
-                "pid": ev_pid,
-                "ppid": ev_ppid,
-                "comm": ev_comm,
-                "path": ev_path,
-                "errno": ret_to_errno_name(ev.get("ret", 0)),
-            }
-        elif ev_type == "connect" and ev_pid in suspicious_pids:
-            alert = {
-                "severity": "HIGH",
-                "reason": "outbound connect from temp-executed process",
-                "pid": ev_pid,
-                "ppid": ev_ppid,
-                "comm": ev_comm,
-                "family": ev.get("family", "ipv4"),
-                "daddr": ev.get("daddr"),
-                "dport": ev.get("dport"),
-            }
-        elif ev_type == "memfd_create":
-            alert = {
-                "severity": "HIGH",
-                "reason": "fileless execution attempt",
-                "pid": ev_pid,
-                "ppid": ev_ppid,
-                "comm": ev_comm,
-                "name": ev.get("name") or ev_path,
-            }
-        elif ev_type == "ptrace":
-            if _is_allowlisted(ev_comm, "ptrace", active_allowlist):
-                continue
-            alert = {
-                "severity": "HIGH",
-                "reason": "process tracing / injection attempt",
-                "pid": ev_pid,
-                "ppid": ev_ppid,
-                "comm": ev_comm,
-                "request": ev.get("request", 0),
-                "target_pid": ev.get("target_pid", 0),
-            }
-
-        if alert is not None:
-            if ev_uid is not None:
-                alert["uid"] = ev_uid
-            alerts.append(alert)
-
-    return alerts, total_scanned
-
-
-def _alert_target(alert: dict) -> str:
-    """Return a concise target string for an alert."""
-    if alert.get("path"):
-        return str(alert["path"])
-    if alert.get("name"):
-        return str(alert["name"])
-    if "target_pid" in alert:
-        return f"pid:{alert['target_pid']}"
-    if alert.get("daddr") is not None:
-        return f"{alert.get('daddr')}:{alert.get('dport')}"
-    return ""
-
-
-def _init_db(db_path: Path | None = None) -> sqlite3.Connection:
-    """Open the SQLite alert history database and ensure schema exists."""
-    target_path = DB_PATH if db_path is None else db_path
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(target_path))
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS alerts (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            timestamp TEXT NOT NULL,
-            severity TEXT NOT NULL,
-            reason TEXT NOT NULL,
-            pid INTEGER NOT NULL,
-            ppid INTEGER NOT NULL,
-            uid INTEGER,
-            comm TEXT NOT NULL,
-            target TEXT,
-            argv TEXT,
-            payload_json TEXT NOT NULL
-        )
-        """
-    )
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_alerts_ts ON alerts(timestamp)")
-    conn.commit()
-    return conn
+ret_to_errno_name = security.ret_to_errno_name
+analyze_security_events = security.analyze_security_events
 
 
 def save_alerts(alerts: list[dict], db_path: Path | None = None) -> int:
-    """Persist new security_watch alerts to SQLite and return inserted row count."""
-    if not alerts:
-        return 0
-    ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    rows = [
-        (
-            ts,
-            a.get("severity", "UNKNOWN"),
-            a.get("reason", ""),
-            int(a.get("pid", 0)),
-            int(a.get("ppid", 0)),
-            a.get("uid"),
-            a.get("comm", ""),
-            _alert_target(a),
-            a.get("argv"),
-            json.dumps(a),
-        )
-        for a in alerts
-    ]
-    conn = _init_db(db_path)
-    try:
-        conn.executemany(
-            """
-            INSERT INTO alerts (
-                timestamp, severity, reason, pid, ppid, uid, comm, target, argv, payload_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            rows,
-        )
-        conn.commit()
-    finally:
-        conn.close()
-    return len(rows)
+    """Persist security_watch alerts to SQLite and return inserted row count."""
+    return db.save_alerts(alerts, db_path=DB_PATH if db_path is None else db_path)
 
 
-def ret_to_errno_name(ret: int) -> str:
-    if ret >= 0:
-        return "OK"
-    code = -ret
-    return errno.errorcode.get(code, f"ERRNO_{code}")
+def _run_ebpf_window(
+    extra_args: list[str],
+    duration_sec: int,
+) -> tuple[str, str, int] | dict:
+    """Run syscope_loader for duration_sec using direct caps or sudo -n, with fallback info."""
+    if not EBPF_BIN.exists():
+        return {
+            "error": f"eBPF loader binary not found at {EBPF_BIN}. Run `make` first.",
+            "capabilities": collector.probe_capabilities(EBPF_BIN, TRACER_BIN),
+        }
+
+    duration_sec = max(1, min(duration_sec, 15))
+    cmd = collector.build_ebpf_command(EBPF_BIN, extra_args)
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=str(ROOT_DIR),
+    )
+
+    time.sleep(duration_sec)
+    if proc.poll() is None:
+        proc.send_signal(signal.SIGINT)
+
+    stdout, stderr = proc.communicate(timeout=5)
+    if proc.returncode not in (0, -signal.SIGINT) and stderr.strip():
+        return {
+            "error": (
+                "Failed to run syscope_loader. Run `make setcap` (recommended) "
+                "or `sudo -v` first."
+            ),
+            "stderr": stderr.strip(),
+            "capabilities": collector.probe_capabilities(EBPF_BIN, TRACER_BIN),
+            "proc_fallback": collector.proc_snapshot_fallback(limit=15),
+        }
+
+    return stdout, stderr, duration_sec
 
 
 @mcp.tool()
 def trace_command(command: list[str], ignore_locale: bool = True) -> dict:
     """
-    Run a command under engine/ptrace_tracer (C11)
-    and return a summary of system calls and failed file opens (openat).
+    [Single-Command Debugging | No sudo required]
+    Run a command under ptrace_tracer (C11) to inspect execve calls, total syscalls,
+    and failed file opens (openat) with symbolic errno names (ENOENT, EACCES, etc.).
+    Use this when troubleshooting why a specific CLI command or script is failing.
     """
     if not command:
         return {"error": "command cannot be empty"}
@@ -284,6 +133,32 @@ def trace_command(command: list[str], ignore_locale: bool = True) -> dict:
 
 
 @mcp.tool()
+def guard_command(
+    command: list[str],
+    block_sensitive: bool = False,
+    allowlist: list[list[str]] | None = None,
+    timeout_sec: int = 15,
+) -> dict:
+    """
+    [Pre-flight Security Sandbox | No sudo required]
+    Execute an untrusted or unfamiliar command inside ptrace_tracer to audit or block
+    access to sensitive files (/etc/shadow, ~/.ssh/, ~/.aws/credentials, .env) and
+    execution from /tmp/ or /dev/shm/. Set block_sensitive=True to SIGKILL immediately
+    on the first policy violation.
+    """
+    effective_allowlist = (
+        db.get_allowlist_pairs(DB_PATH) if allowlist is None else allowlist
+    )
+    return security.guard_command(
+        command=command,
+        tracer_bin=TRACER_BIN,
+        block_sensitive=block_sensitive,
+        allowlist=effective_allowlist,
+        timeout_sec=timeout_sec,
+    )
+
+
+@mcp.tool()
 def trace_ebpf_errors(
     pid: int | None = None,
     comm: str | None = None,
@@ -292,39 +167,21 @@ def trace_ebpf_errors(
     ignore_locale: bool = True,
 ) -> dict:
     """
-    Trace execve events as well as openat & connect errors (IPv4/IPv6, ret < 0)
-    using eBPF (syscope_loader) for duration_sec seconds, with optional
-    --pid or --comm (kernel-space) filtering, then aggregate them by count.
+    [System-wide Troubleshooting | eBPF]
+    Trace execve events plus failed openat and IPv4/IPv6 connect syscalls (ret < 0)
+    across the host using eBPF for duration_sec (1..15s), with optional kernel-space
+    --pid or --comm filtering. Falls back to /proc snapshot diagnostics if eBPF is unavailable.
     """
-    if not EBPF_BIN.exists():
-        return {"error": f"eBPF loader binary not found at {EBPF_BIN}"}
-
-    duration_sec = max(1, min(duration_sec, 15))
-    cmd = ["sudo", "-n", str(EBPF_BIN), "--errors-only"]
+    extra_args = ["--errors-only"]
     if pid is not None and pid > 0:
-        cmd.extend(["--pid", str(pid)])
+        extra_args.extend(["--pid", str(pid)])
     if comm:
-        cmd.extend(["--comm", comm])
+        extra_args.extend(["--comm", comm])
 
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        cwd=str(ROOT_DIR),
-    )
-
-    time.sleep(duration_sec)
-    if proc.poll() is None:
-        proc.send_signal(signal.SIGINT)
-
-    stdout, stderr = proc.communicate(timeout=5)
-
-    if proc.returncode not in (0, -signal.SIGINT) and stderr.strip():
-        return {
-            "error": "Failed to run syscope_loader via sudo -n. Run `sudo -v` first.",
-            "stderr": stderr.strip(),
-        }
+    res = _run_ebpf_window(extra_args, duration_sec)
+    if isinstance(res, dict):
+        return res
+    stdout, _, clamped_dur = res
 
     execve_counts: Counter[tuple[str, str, int]] = Counter()
     open_counts: Counter[tuple[str, str, int, str]] = Counter()
@@ -372,7 +229,7 @@ def trace_ebpf_errors(
     return {
         "pid_filter": pid,
         "comm_filter": comm,
-        "duration_sec": duration_sec,
+        "duration_sec": clamped_dur,
         "ignore_locale": ignore_locale,
         "total_raw_events": total_raw,
         "execve_events": [
@@ -407,48 +264,35 @@ def security_watch(
     allowlist: list[list[str]] | None = None,
 ) -> dict:
     """
-    Monitor suspicious activity via eBPF for duration_sec seconds:
-    sensitive file access (/etc/shadow, ~/.ssh/, .env, etc.) and execution/connections
-    (IPv4/IPv6) from /tmp or /dev/shm. Supports optional allowlist filtering (default: ALLOWLIST)
-    and exporting reports to JSON or Markdown.
+    [On-Demand Security Triage | eBPF + Lineage + Risk Score]
+    Monitor system-wide eBPF events for duration_sec (1..15s) to detect /tmp or /dev/shm
+    execution, outbound connections from temp processes, fileless memfd_create, ptrace injection,
+    and sensitive file access. Enriches alerts with process lineage & 0-100 risk_score,
+    applies persistent SQLite allowlist (unless allowlist is explicitly passed),
+    updates behavioral baseline, and optionally exports JSON/Markdown reports.
     """
-    if not EBPF_BIN.exists():
-        return {"error": f"eBPF loader binary not found at {EBPF_BIN}"}
+    extra_args = ["--comm", comm] if comm else []
+    res = _run_ebpf_window(extra_args, duration_sec)
+    if isinstance(res, dict):
+        return res
+    stdout, _, clamped_dur = res
 
-    duration_sec = max(1, min(duration_sec, 15))
-    cmd = ["sudo", "-n", str(EBPF_BIN)]
-    if comm:
-        cmd.extend(["--comm", comm])
-
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        cwd=str(ROOT_DIR),
+    effective_allowlist = (
+        db.get_allowlist_pairs(DB_PATH) if allowlist is None else allowlist
     )
-
-    time.sleep(duration_sec)
-    if proc.poll() is None:
-        proc.send_signal(signal.SIGINT)
-
-    stdout, stderr = proc.communicate(timeout=5)
-
-    if proc.returncode not in (0, -signal.SIGINT) and stderr.strip():
-        return {
-            "error": "Failed to run syscope_loader via sudo -n. Run `sudo -v` first.",
-            "stderr": stderr.strip(),
-        }
-
-    alerts, total_scanned = analyze_security_events(
+    known_edges = db.get_known_edges(DB_PATH)
+    alerts, total_scanned, observed_edges = security.analyze_security_events_with_context(
         stdout.splitlines(),
         max_events=max_events,
-        allowlist=allowlist,
+        allowlist=effective_allowlist,
+        known_edges=known_edges,
+        resolve_proc=True,
     )
     save_alerts(alerts)
+    db.record_baseline_edges(observed_edges, db_path=DB_PATH)
 
-    result = {
-        "duration_sec": duration_sec,
+    result: dict = {
+        "duration_sec": clamped_dur,
         "comm_filter": comm,
         "total_scanned": total_scanned,
         "alert_count": len(alerts),
@@ -465,13 +309,17 @@ def security_watch(
         else:
             lines = [
                 f"# syscope Security Watch Report ({ts})",
-                f"- Duration: `{duration_sec}s` | Scanned: `{total_scanned}` | Alerts: `{len(alerts)}`",
+                f"- Duration: `{clamped_dur}s` | Scanned: `{total_scanned}` | Alerts: `{len(alerts)}`",
                 "",
             ]
             for a in alerts:
-                target = _alert_target(a)
+                target = db.alert_target(a)
+                risk = a.get("risk_score", 0)
+                lineage = a.get("lineage", "")
+                extra = f" | lineage: `{lineage}`" if lineage else ""
                 lines.append(
-                    f"- **[{a['severity']}]** `{a['comm']}` (pid `{a['pid']}`, ppid `{a['ppid']}`): {a['reason']} — `{target}`"
+                    f"- **[{a['severity']} | risk {risk}]** `{a['comm']}` "
+                    f"(pid `{a['pid']}`, ppid `{a['ppid']}`): {a['reason']} — `{target}`{extra}"
                 )
             out_path.write_text("\n".join(lines) + "\n")
         result["report_file"] = str(out_path)
@@ -487,47 +335,99 @@ def query_alerts(
     limit: int = 50,
 ) -> dict:
     """
-    Query persisted security_watch alerts from the local SQLite history (data/alerts.db)
-    without re-running eBPF.
+    [Instant Historical Query | No eBPF needed]
+    Query persisted alerts (from security_watch or the background collector) stored in
+    data/alerts.db without re-running eBPF. Returns severity, risk_score, process lineage,
+    and full alert metadata.
     """
-    since_minutes = max(1, since_minutes)
-    limit = max(1, min(limit, 500))
-    cutoff = (datetime.now(timezone.utc) - timedelta(minutes=since_minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-    clauses = ["timestamp >= ?"]
-    params: list[object] = [cutoff]
-
-    if severity:
-        clauses.append("severity = ?")
-        params.append(severity.upper())
-    if comm:
-        clauses.append("comm = ?")
-        params.append(comm)
-
-    params.append(limit)
-    sql = f"SELECT id, timestamp, payload_json FROM alerts WHERE {' AND '.join(clauses)} ORDER BY id DESC LIMIT ?"
-
-    conn = _init_db()
-    try:
-        rows = conn.execute(sql, params).fetchall()
-    finally:
-        conn.close()
-
-    alerts = []
-    for row_id, ts, payload_json in rows:
-        item = {"id": row_id, "timestamp": ts}
-        try:
-            item.update(json.loads(payload_json))
-        except json.JSONDecodeError:
-            pass
-        alerts.append(item)
-
+    alerts = db.query_alerts_db(
+        since_minutes=since_minutes,
+        severity=severity,
+        comm=comm,
+        limit=limit,
+        db_path=DB_PATH,
+    )
     return {
-        "since_minutes": since_minutes,
+        "since_minutes": max(1, since_minutes),
         "severity_filter": severity,
         "comm_filter": comm,
         "count": len(alerts),
         "alerts": alerts,
+    }
+
+
+@mcp.tool()
+def manage_allowlist(
+    action: str = "list",
+    comm: str | None = None,
+    target: str | None = None,
+    reason: str = "",
+    rule_id: int | None = None,
+) -> dict:
+    """
+    [False-Positive Management | Persistent SQLite]
+    Manage persistent allowlist rules in data/alerts.db used by security_watch,
+    guard_command, and the background collector.
+    - action="list": Show all active allowlist rules.
+    - action="add": Add/update rule for (comm, target), e.g. comm="gdb", target="ptrace".
+    - action="remove": Delete rule by rule_id or (comm, target).
+    """
+    act = action.lower().strip()
+    if act == "list":
+        rules = db.list_allowlist_rules(DB_PATH)
+        return {"count": len(rules), "rules": rules}
+    if act == "add":
+        if not comm or not target:
+            return {"error": "Both `comm` and `target` are required for action='add'."}
+        rule = db.add_allowlist_rule(comm=comm, target=target, reason=reason, db_path=DB_PATH)
+        return {"status": "added", "rule": rule}
+    if act == "remove":
+        deleted = db.remove_allowlist_rule(
+            rule_id=rule_id, comm=comm, target=target, db_path=DB_PATH
+        )
+        return {"status": "removed", "deleted_count": deleted}
+    return {"error": f"Unknown action '{action}'. Use 'list', 'add', or 'remove'."}
+
+
+@mcp.tool()
+def collector_control(
+    action: str = "status",
+    comm: str | None = None,
+) -> dict:
+    """
+    [24/7 Background eBPF Monitoring]
+    Control the continuous background eBPF security collector daemon that streams alerts
+    and process baselines into data/alerts.db so query_alerts is always up to date.
+    - action="status": Inspect collector state, PID, heartbeat, and event/alert counters.
+    - action="start": Start background collector (optional comm filter).
+    - action="stop": Gracefully stop the background collector.
+    """
+    act = action.lower().strip()
+    if act == "status":
+        return {"collector": collector.get_collector_health(DB_PATH)}
+    if act == "start":
+        return collector.start_collector(comm=comm, ebpf_bin=EBPF_BIN, db_path=DB_PATH)
+    if act == "stop":
+        return collector.stop_collector(db_path=DB_PATH)
+    return {"error": f"Unknown action '{action}'. Use 'status', 'start', or 'stop'."}
+
+
+@mcp.tool()
+def system_health() -> dict:
+    """
+    [Diagnostics & Capability Check]
+    Inspect syscope readiness: C/eBPF binary availability, kernel BTF support,
+    privilege mode (root / setcap / sudo_nopasswd / unprivileged), background collector
+    status, persistent allowlist count, and /proc fallback readiness.
+    """
+    caps = collector.probe_capabilities(EBPF_BIN, TRACER_BIN)
+    coll = collector.get_collector_health(DB_PATH)
+    rules = db.list_allowlist_rules(DB_PATH)
+    return {
+        "capabilities": caps,
+        "collector": coll,
+        "allowlist_rule_count": len(rules),
+        "db_path": str(DB_PATH),
     }
 
 

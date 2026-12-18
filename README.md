@@ -21,7 +21,10 @@ syscope/
 │       ├── syscope_loader.c     # libbpf ring-buffer consumer emitting JSONL
 │       └── vmlinux.h            # Kernel type definitions for CO-RE
 ├── mcp_server/
-│   ├── server.py                # FastMCP/MCPServer exposing syscope tools
+│   ├── server.py                # MCPServer exposing 8 syscope tools
+│   ├── db.py                    # SQLite persistence (alerts, allowlist, baseline, collector state)
+│   ├── security.py              # Process lineage, 0-100 risk scoring & ptrace guardrails
+│   ├── collector.py             # Privilege detection (setcap/sudo), /proc fallback & daemon collector
 │   └── analyzer.py              # Standalone CLI wrapper for ptrace_tracer
 ├── tests/
 │   └── smoke.py                 # Stdlib-only smoke tests (no sudo or eBPF required)
@@ -164,12 +167,34 @@ Parameters:
 - **`allowlist`**: List of `[comm, path_substring]` pairs to suppress expected sensitive-path or `ptrace` accesses (`"*"` matches any `comm`; for `ptrace`, `"ptrace"` is matched as the target). Defaults to `[["curl", "/.ssh/known_hosts"]]`; pass `[]` to disable allowlisting.
 
 ### `query_alerts(since_minutes=60, severity=None, comm=None, limit=50)`
-Queries persisted `security_watch` alerts from `data/alerts.db` without re-running eBPF.
+Queries persisted `security_watch` / background-collector alerts from `data/alerts.db` without re-running eBPF.
 - **`since_minutes`**: Lookback window in minutes (default: `60`, minimum: `1`).
 - **`severity`**: Optional severity filter (e.g. `"HIGH"`, `"MEDIUM"`).
 - **`comm`**: Optional process name filter (`comm`).
 - **`limit`**: Maximum number of alerts to return, newest first (default: `50`, range: `1..500`).
-- **Returns**: `since_minutes`, `severity_filter`, `comm_filter`, `count`, and `alerts`.
+- **Returns**: `since_minutes`, `severity_filter`, `comm_filter`, `count`, and `alerts` (including `risk_score` and `lineage`).
+
+### `guard_command(command, block_sensitive=False, allowlist=None, timeout_sec=15)`
+Pre-flight security sandbox using `ptrace_tracer` (no `sudo` required). Audits or blocks (`SIGKILL`) commands that access sensitive files (`/etc/shadow`, `/.ssh/`, `/.aws/credentials`, `/.env`) or execute from `/tmp/` or `/dev/shm/`.
+- **`command`**: Command and arguments to run (`list[str]`).
+- **`block_sensitive`**: Immediately `SIGKILL` the process group on the first policy violation (default: `False`).
+- **`allowlist`**: Optional override list of `[comm, path_substring]`; defaults to persistent SQLite allowlist.
+- **`timeout_sec`**: Maximum execution time in seconds (default: `15`, range: `1..60`).
+
+### `manage_allowlist(action="list", comm=None, target=None, reason="", rule_id=None)`
+Manage persistent false-positive allowlist rules in `data/alerts.db`.
+- **`action`**: `"list"`, `"add"`, or `"remove"`.
+- **`comm` / `target`**: Process name and path/target substring (e.g. `comm="gdb"`, `target="ptrace"`).
+- **`reason`**: Optional description for the rule.
+- **`rule_id`**: Rule ID to delete when `action="remove"`.
+
+### `collector_control(action="status", comm=None)`
+Control the continuous 24/7 background eBPF collector daemon that streams alerts and process-lineage baselines into `data/alerts.db`.
+- **`action`**: `"status"`, `"start"`, or `"stop"`.
+- **`comm`**: Optional kernel-space `--comm` filter when starting the collector.
+
+### `system_health()`
+Diagnostics tool reporting binary readiness, kernel BTF availability, privilege mode (`root`, `setcap`, `sudo_nopasswd`, or `unprivileged`), background collector status, persistent allowlist count, and `/proc` fallback readiness.
 
 ## MCP Client Configuration
 
