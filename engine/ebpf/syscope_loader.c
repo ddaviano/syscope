@@ -11,24 +11,30 @@
 #define MAX_PATH_LEN 256
 
 enum event_type {
-    EVENT_OPENAT = 1,
-    EVENT_EXECVE = 2,
+    EVENT_OPENAT  = 1,
+    EVENT_EXECVE  = 2,
     EVENT_CONNECT = 3,
 };
 
 struct event {
     __u32 type;
     __u32 pid;
+    __u32 ppid;
+    __u16 family;
+    __u16 dport;
     __s64 ret;
     char comm[16];
     char path[MAX_PATH_LEN];
-    __u32 daddr;
-    __u16 dport;
+    __u8 daddr[16];
+};
+
+struct rodata_cfg {
+    __u32 target_pid;
+    char target_comm[16];
 };
 
 static volatile sig_atomic_t exiting = 0;
 static bool errors_only = false;
-static const char *target_comm = NULL;
 
 static void sig_handler(int sig) {
     (void)sig;
@@ -62,9 +68,6 @@ static int handle_event(void *ctx, void *data, size_t data_sz) {
 
     const struct event *e = (const struct event *)data;
 
-    if (target_comm && strcmp(e->comm, target_comm) != 0)
-        return 0;
-
     if (errors_only && e->type != EVENT_EXECVE && e->ret >= 0)
         return 0;
 
@@ -79,7 +82,7 @@ static int handle_event(void *ctx, void *data, size_t data_sz) {
         fputs("\"unknown\"", stdout);
     }
 
-    printf(",\"pid\":%u,\"comm\":", e->pid);
+    printf(",\"pid\":%u,\"ppid\":%u,\"comm\":", e->pid, e->ppid);
     print_json_escaped(e->comm);
 
     if (e->type == EVENT_OPENAT) {
@@ -90,10 +93,10 @@ static int handle_event(void *ctx, void *data, size_t data_sz) {
         fputs(",\"path\":", stdout);
         print_json_escaped(e->path);
     } else if (e->type == EVENT_CONNECT) {
-        char ip[INET_ADDRSTRLEN] = "0.0.0.0";
-        struct in_addr in = { .s_addr = e->daddr };
-        inet_ntop(AF_INET, &in, ip, sizeof(ip));
-        printf(",\"daddr\":\"%s\",\"dport\":%u,\"ret\":%lld",
+        char ip[INET6_ADDRSTRLEN] = "0.0.0.0";
+        inet_ntop(e->family, e->daddr, ip, sizeof(ip));
+        printf(",\"family\":\"%s\",\"daddr\":\"%s\",\"dport\":%u,\"ret\":%lld",
+               e->family == AF_INET6 ? "ipv6" : "ipv4",
                ip, e->dport, (long long)e->ret);
     }
 
@@ -104,15 +107,15 @@ static int handle_event(void *ctx, void *data, size_t data_sz) {
 
 int main(int argc, char **argv) {
     int exit_code = 1;
-    __u32 target_pid = 0;
+    struct rodata_cfg cfg = {};
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--errors-only") == 0) {
             errors_only = true;
         } else if (strcmp(argv[i], "--pid") == 0 && i + 1 < argc) {
-            target_pid = (__u32)strtoul(argv[++i], NULL, 10);
+            cfg.target_pid = (__u32)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--comm") == 0 && i + 1 < argc) {
-            target_comm = argv[++i];
+            strncpy(cfg.target_comm, argv[++i], sizeof(cfg.target_comm) - 1);
         }
     }
 
@@ -125,12 +128,9 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    if (target_pid > 0) {
-        struct bpf_map *rodata = bpf_object__find_map_by_name(obj, ".rodata");
-        if (rodata) {
-            size_t sz = sizeof(target_pid);
-            bpf_map__set_initial_value(rodata, &target_pid, sz);
-        }
+    struct bpf_map *rodata = bpf_object__find_map_by_name(obj, ".rodata");
+    if (rodata && (cfg.target_pid > 0 || cfg.target_comm[0] != '\0')) {
+        bpf_map__set_initial_value(rodata, &cfg, sizeof(cfg));
     }
 
     if (bpf_object__load(obj)) {

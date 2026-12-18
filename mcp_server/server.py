@@ -4,6 +4,7 @@ import signal
 import subprocess
 import time
 from collections import Counter
+from datetime import datetime
 from pathlib import Path
 from mcp.server.mcpserver import MCPServer
 
@@ -22,11 +23,13 @@ SENSITIVE_PATHS = (
     "/.env",
 )
 
+
 def ret_to_errno_name(ret: int) -> str:
     if ret >= 0:
         return "OK"
     code = -ret
     return errno.errorcode.get(code, f"ERRNO_{code}")
+
 
 @mcp.tool()
 def trace_command(command: list[str], ignore_locale: bool = True) -> dict:
@@ -85,6 +88,7 @@ def trace_command(command: list[str], ignore_locale: bool = True) -> dict:
         "target_stderr": proc.stderr.strip(),
     }
 
+
 @mcp.tool()
 def trace_ebpf_errors(
     pid: int | None = None,
@@ -94,9 +98,9 @@ def trace_ebpf_errors(
     ignore_locale: bool = True,
 ) -> dict:
     """
-    Menyadap event execve serta error openat & connect (ret < 0) menggunakan eBPF
-    (syscope_loader) selama duration_sec detik, dengan filter opsional --pid atau --comm,
-    lalu mengagregasinya berdasarkan count.
+    Menyadap event execve serta error openat & connect (IPv4/IPv6, ret < 0)
+    menggunakan eBPF (syscope_loader) selama duration_sec detik, dengan filter
+    opsional --pid atau --comm (kernel-space), lalu mengagregasinya berdasarkan count.
     """
     if not EBPF_BIN.exists():
         return {"error": f"Binary eBPF loader tidak ditemukan di {EBPF_BIN}"}
@@ -124,13 +128,13 @@ def trace_ebpf_errors(
 
     if proc.returncode not in (0, -signal.SIGINT) and stderr.strip():
         return {
-            "error": "Gagal menjalankan syscope_loader. Pastikan sudah diberi CAP_BPF (make setcap) atau jalankan dengan sudo.",
+            "error": "Gagal menjalankan syscope_loader via sudo -n. Jalankan `sudo -v` terlebih dahulu.",
             "stderr": stderr.strip(),
         }
 
-    execve_counts: Counter[tuple[str, str]] = Counter()
+    execve_counts: Counter[tuple[str, str, int]] = Counter()
     open_counts: Counter[tuple[str, str, int, str]] = Counter()
-    connect_counts: Counter[tuple[str, str, int, int, str]] = Counter()
+    connect_counts: Counter[tuple[str, str, str, int, int, str]] = Counter()
     total_raw = 0
 
     for line in stdout.splitlines():
@@ -142,6 +146,9 @@ def trace_ebpf_errors(
         except json.JSONDecodeError:
             continue
 
+        if total_raw >= max_events:
+            break
+
         event_type = ev.get("event")
         ev_comm = ev.get("comm", "")
 
@@ -152,11 +159,12 @@ def trace_ebpf_errors(
             ret = ev.get("ret", 0)
             open_counts[(ev_comm, path, ret, ret_to_errno_name(ret))] += 1
         elif event_type == "execve":
-            execve_counts[(ev_comm, ev.get("path", ""))] += 1
+            execve_counts[(ev_comm, ev.get("path", ""), ev.get("ppid", 0))] += 1
         elif event_type == "connect":
             ret = ev.get("ret", 0)
             connect_counts[(
                 ev_comm,
+                ev.get("family", "ipv4"),
                 ev.get("daddr", ""),
                 ev.get("dport", 0),
                 ret,
@@ -166,8 +174,6 @@ def trace_ebpf_errors(
             continue
 
         total_raw += 1
-        if total_raw >= max_events:
-            break
 
     return {
         "pid_filter": pid,
@@ -176,28 +182,39 @@ def trace_ebpf_errors(
         "ignore_locale": ignore_locale,
         "total_raw_events": total_raw,
         "execve_events": [
-            {"comm": c, "path": p, "count": cnt}
-            for (c, p), cnt in execve_counts.most_common()
+            {"comm": c, "path": p, "ppid": pp, "count": cnt}
+            for (c, p, pp), cnt in execve_counts.most_common()
         ],
         "failed_opens": [
             {"comm": c, "path": p, "ret": r, "errno": en, "count": cnt}
             for (c, p, r, en), cnt in open_counts.most_common()
         ],
         "failed_connects": [
-            {"comm": c, "daddr": daddr, "dport": dport, "ret": r, "errno": en, "count": cnt}
-            for (c, daddr, dport, r, en), cnt in connect_counts.most_common()
+            {
+                "comm": c,
+                "family": fam,
+                "daddr": daddr,
+                "dport": dport,
+                "ret": r,
+                "errno": en,
+                "count": cnt,
+            }
+            for (c, fam, daddr, dport, r, en), cnt in connect_counts.most_common()
         ],
     }
+
 
 @mcp.tool()
 def security_watch(
     duration_sec: int = 5,
     comm: str | None = None,
     max_events: int = 500,
+    report_format: str | None = None,
 ) -> dict:
     """
     Memantau aktivitas mencurigakan via eBPF selama duration_sec detik:
-    akses file sensitif (/etc/shadow, ~/.ssh/, .env, dll.) dan eksekusi binary dari /tmp atau /dev/shm.
+    akses file sensitif (/etc/shadow, ~/.ssh/, .env, dll.) dan eksekusi/koneksi
+    IPv4/IPv6 dari /tmp atau /dev/shm. Opsional ekspor laporan ke JSON atau Markdown.
     """
     if not EBPF_BIN.exists():
         return {"error": f"Binary eBPF loader tidak ditemukan di {EBPF_BIN}"}
@@ -223,7 +240,7 @@ def security_watch(
 
     if proc.returncode not in (0, -signal.SIGINT) and stderr.strip():
         return {
-            "error": "Gagal menjalankan syscope_loader. Pastikan sudah diberi CAP_BPF (make setcap) atau jalankan dengan sudo.",
+            "error": "Gagal menjalankan syscope_loader via sudo -n. Jalankan `sudo -v` terlebih dahulu.",
             "stderr": stderr.strip(),
         }
 
@@ -240,12 +257,13 @@ def security_watch(
         except json.JSONDecodeError:
             continue
 
-        total_scanned += 1
-        if total_scanned > max_events:
+        if total_scanned >= max_events:
             break
+        total_scanned += 1
 
         ev_type = ev.get("event")
         ev_pid = ev.get("pid", 0)
+        ev_ppid = ev.get("ppid", 0)
         ev_comm = ev.get("comm", "")
         ev_path = ev.get("path", "")
 
@@ -255,6 +273,7 @@ def security_watch(
                 "severity": "HIGH",
                 "reason": "execve from writable temp directory",
                 "pid": ev_pid,
+                "ppid": ev_ppid,
                 "comm": ev_comm,
                 "path": ev_path,
             })
@@ -263,6 +282,7 @@ def security_watch(
                 "severity": "MEDIUM",
                 "reason": "sensitive file access attempt",
                 "pid": ev_pid,
+                "ppid": ev_ppid,
                 "comm": ev_comm,
                 "path": ev_path,
                 "errno": ret_to_errno_name(ev.get("ret", 0)),
@@ -272,18 +292,44 @@ def security_watch(
                 "severity": "HIGH",
                 "reason": "outbound connect from temp-executed process",
                 "pid": ev_pid,
+                "ppid": ev_ppid,
                 "comm": ev_comm,
+                "family": ev.get("family", "ipv4"),
                 "daddr": ev.get("daddr"),
                 "dport": ev.get("dport"),
             })
 
-    return {
+    result = {
         "duration_sec": duration_sec,
         "comm_filter": comm,
         "total_scanned": total_scanned,
         "alert_count": len(alerts),
         "alerts": alerts,
     }
+
+    if report_format in ("json", "md"):
+        reports_dir = ROOT_DIR / "reports"
+        reports_dir.mkdir(exist_ok=True)
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        out_path = reports_dir / f"security_watch_{ts}.{report_format}"
+        if report_format == "json":
+            out_path.write_text(json.dumps(result, indent=2))
+        else:
+            lines = [
+                f"# syscope Security Watch Report ({ts})",
+                f"- Duration: `{duration_sec}s` | Scanned: `{total_scanned}` | Alerts: `{len(alerts)}`",
+                "",
+            ]
+            for a in alerts:
+                target = a.get("path") or f"{a.get('daddr')}:{a.get('dport')}"
+                lines.append(
+                    f"- **[{a['severity']}]** `{a['comm']}` (pid `{a['pid']}`, ppid `{a['ppid']}`): {a['reason']} — `{target}`"
+                )
+            out_path.write_text("\n".join(lines) + "\n")
+        result["report_file"] = str(out_path)
+
+    return result
+
 
 if __name__ == "__main__":
     mcp.run()
