@@ -9,22 +9,29 @@
 #include <unistd.h>
 
 #define MAX_PATH_LEN 256
+#define MAX_ARGV_LEN 128
 
 enum event_type {
-    EVENT_OPENAT  = 1,
-    EVENT_EXECVE  = 2,
-    EVENT_CONNECT = 3,
+    EVENT_OPENAT       = 1,
+    EVENT_EXECVE       = 2,
+    EVENT_CONNECT      = 3,
+    EVENT_PTRACE       = 4,
+    EVENT_MEMFD_CREATE = 5,
 };
 
 struct event {
     __u32 type;
     __u32 pid;
     __u32 ppid;
+    __u32 uid;
+    __u32 target_pid;
     __u16 family;
     __u16 dport;
     __s64 ret;
+    __u64 ptrace_req;
     char comm[16];
     char path[MAX_PATH_LEN];
+    char argv[MAX_ARGV_LEN];
     __u8 daddr[16];
 };
 
@@ -78,11 +85,15 @@ static int handle_event(void *ctx, void *data, size_t data_sz) {
         fputs("\"execve\"", stdout);
     } else if (e->type == EVENT_CONNECT) {
         fputs("\"connect\"", stdout);
+    } else if (e->type == EVENT_PTRACE) {
+        fputs("\"ptrace\"", stdout);
+    } else if (e->type == EVENT_MEMFD_CREATE) {
+        fputs("\"memfd_create\"", stdout);
     } else {
         fputs("\"unknown\"", stdout);
     }
 
-    printf(",\"pid\":%u,\"ppid\":%u,\"comm\":", e->pid, e->ppid);
+    printf(",\"pid\":%u,\"ppid\":%u,\"uid\":%u,\"comm\":", e->pid, e->ppid, e->uid);
     print_json_escaped(e->comm);
 
     if (e->type == EVENT_OPENAT) {
@@ -92,12 +103,20 @@ static int handle_event(void *ctx, void *data, size_t data_sz) {
     } else if (e->type == EVENT_EXECVE) {
         fputs(",\"path\":", stdout);
         print_json_escaped(e->path);
+        fputs(",\"argv\":", stdout);
+        print_json_escaped(e->argv);
     } else if (e->type == EVENT_CONNECT) {
         char ip[INET6_ADDRSTRLEN] = "0.0.0.0";
         inet_ntop(e->family, e->daddr, ip, sizeof(ip));
         printf(",\"family\":\"%s\",\"daddr\":\"%s\",\"dport\":%u,\"ret\":%lld",
                e->family == AF_INET6 ? "ipv6" : "ipv4",
                ip, e->dport, (long long)e->ret);
+    } else if (e->type == EVENT_PTRACE) {
+        printf(",\"request\":%llu,\"target_pid\":%u",
+               (unsigned long long)e->ptrace_req, e->target_pid);
+    } else if (e->type == EVENT_MEMFD_CREATE) {
+        fputs(",\"name\":", stdout);
+        print_json_escaped(e->path);
     }
 
     puts("}");
@@ -139,11 +158,11 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    struct bpf_link *links[8];
+    struct bpf_link *links[16];
     int nlinks = 0;
     struct bpf_program *prog;
     bpf_object__for_each_program(prog, obj) {
-        if (nlinks >= 8)
+        if (nlinks >= 16)
             break;
         struct bpf_link *link = bpf_program__attach(prog);
         if (!link) {

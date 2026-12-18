@@ -2,6 +2,7 @@
 
 import json
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -110,12 +111,15 @@ class SyscopeSmokeTests(unittest.TestCase):
 
     def test_security_watch_default_allowlist(self) -> None:
         mock_proc = _make_mock_popen(MOCK_JSONL_EVENTS)
-        with (
-            patch.object(server, "EBPF_BIN", new=Path(__file__)),
-            patch.object(server.subprocess, "Popen", return_value=mock_proc),
-            patch.object(server.time, "sleep", return_value=None),
-        ):
-            result = server.security_watch(duration_sec=1)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_db = Path(tmpdir) / "alerts.db"
+            with (
+                patch.object(server, "DB_PATH", new=tmp_db),
+                patch.object(server, "EBPF_BIN", new=Path(__file__)),
+                patch.object(server.subprocess, "Popen", return_value=mock_proc),
+                patch.object(server.time, "sleep", return_value=None),
+            ):
+                result = server.security_watch(duration_sec=1)
 
         self.assertEqual(result["total_scanned"], 4)
         self.assertEqual(result["alert_count"], 3)
@@ -132,12 +136,15 @@ class SyscopeSmokeTests(unittest.TestCase):
 
     def test_security_watch_empty_allowlist_flags_curl(self) -> None:
         mock_proc = _make_mock_popen(MOCK_JSONL_EVENTS)
-        with (
-            patch.object(server, "EBPF_BIN", new=Path(__file__)),
-            patch.object(server.subprocess, "Popen", return_value=mock_proc),
-            patch.object(server.time, "sleep", return_value=None),
-        ):
-            result = server.security_watch(duration_sec=1, allowlist=[])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_db = Path(tmpdir) / "alerts.db"
+            with (
+                patch.object(server, "DB_PATH", new=tmp_db),
+                patch.object(server, "EBPF_BIN", new=Path(__file__)),
+                patch.object(server.subprocess, "Popen", return_value=mock_proc),
+                patch.object(server.time, "sleep", return_value=None),
+            ):
+                result = server.security_watch(duration_sec=1, allowlist=[])
 
         self.assertEqual(result["alert_count"], 4)
         curl_alerts = [a for a in result["alerts"] if a["comm"] == "curl"]
@@ -151,6 +158,111 @@ class SyscopeSmokeTests(unittest.TestCase):
         )
         self.assertEqual(scanned, 4)
         self.assertEqual(len(alerts), 2)
+
+    def test_v05_ptrace_memfd_uid_argv_detection(self) -> None:
+        events = [
+            json.dumps({
+                "event": "execve",
+                "pid": 3001,
+                "ppid": 1000,
+                "uid": 1000,
+                "comm": "bash",
+                "path": "/tmp/dropper.sh",
+                "argv": "/tmp/dropper.sh -i --stealth",
+            }),
+            json.dumps({
+                "event": "memfd_create",
+                "pid": 3002,
+                "ppid": 3001,
+                "uid": 1000,
+                "comm": "python3",
+                "name": "mem_payload",
+            }),
+            json.dumps({
+                "event": "ptrace",
+                "pid": 3003,
+                "ppid": 3001,
+                "uid": 0,
+                "comm": "injector",
+                "request": 16,
+                "target_pid": 1234,
+            }),
+            json.dumps({
+                "event": "ptrace",
+                "pid": 3004,
+                "ppid": 1000,
+                "uid": 1000,
+                "comm": "gdb",
+                "request": 16,
+                "target_pid": 2222,
+            }),
+        ]
+        alerts, scanned = server.analyze_security_events(
+            events,
+            allowlist=[("gdb", "ptrace")],
+        )
+        self.assertEqual(scanned, 4)
+        self.assertEqual(len(alerts), 3)
+
+        exec_alert, memfd_alert, ptrace_alert = alerts
+        self.assertEqual(exec_alert["severity"], "HIGH")
+        self.assertEqual(exec_alert["uid"], 1000)
+        self.assertEqual(exec_alert["argv"], "/tmp/dropper.sh -i --stealth")
+
+        self.assertEqual(memfd_alert["severity"], "HIGH")
+        self.assertEqual(memfd_alert["reason"], "fileless execution attempt")
+        self.assertEqual(memfd_alert["name"], "mem_payload")
+        self.assertEqual(memfd_alert["uid"], 1000)
+
+        self.assertEqual(ptrace_alert["severity"], "HIGH")
+        self.assertEqual(ptrace_alert["reason"], "process tracing / injection attempt")
+        self.assertEqual(ptrace_alert["request"], 16)
+        self.assertEqual(ptrace_alert["target_pid"], 1234)
+        self.assertEqual(ptrace_alert["uid"], 0)
+
+    def test_sqlite_alert_history_save_and_query(self) -> None:
+        mock_events = "\n".join([
+            json.dumps({
+                "event": "memfd_create",
+                "pid": 4001,
+                "ppid": 1000,
+                "uid": 1000,
+                "comm": "loader",
+                "name": "jit_code",
+            }),
+            json.dumps({
+                "event": "openat",
+                "pid": 4002,
+                "ppid": 1000,
+                "uid": 1000,
+                "comm": "cat",
+                "path": "/etc/shadow",
+                "ret": -13,
+            }),
+        ])
+        mock_proc = _make_mock_popen(mock_events)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_db = Path(tmpdir) / "alerts.db"
+            with (
+                patch.object(server, "DB_PATH", new=tmp_db),
+                patch.object(server, "EBPF_BIN", new=Path(__file__)),
+                patch.object(server.subprocess, "Popen", return_value=mock_proc),
+                patch.object(server.time, "sleep", return_value=None),
+            ):
+                watch_res = server.security_watch(duration_sec=1)
+                self.assertEqual(watch_res["alert_count"], 2)
+
+                all_res = server.query_alerts(since_minutes=60)
+                self.assertEqual(all_res["count"], 2)
+
+                high_res = server.query_alerts(since_minutes=60, severity="high")
+                self.assertEqual(high_res["count"], 1)
+                self.assertEqual(high_res["alerts"][0]["comm"], "loader")
+                self.assertEqual(high_res["alerts"][0]["name"], "jit_code")
+
+                comm_res = server.query_alerts(since_minutes=60, comm="cat", limit=10)
+                self.assertEqual(comm_res["count"], 1)
+                self.assertEqual(comm_res["alerts"][0]["severity"], "MEDIUM")
 
 
 if __name__ == "__main__":

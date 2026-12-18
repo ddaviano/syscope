@@ -1,10 +1,11 @@
 import errno
 import json
 import signal
+import sqlite3
 import subprocess
 import time
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from mcp.server.mcpserver import MCPServer
 
@@ -13,6 +14,7 @@ mcp = MCPServer("syscope")
 ROOT_DIR = Path(__file__).resolve().parent.parent
 TRACER_BIN = ROOT_DIR / "engine" / "ptrace_tracer"
 EBPF_BIN = ROOT_DIR / "engine" / "ebpf" / "syscope_loader"
+DB_PATH = ROOT_DIR / "data" / "alerts.db"
 
 SENSITIVE_PATHS = (
     "/etc/shadow",
@@ -70,23 +72,27 @@ def analyze_security_events(
         ev_type = ev.get("event")
         ev_pid = ev.get("pid", 0)
         ev_ppid = ev.get("ppid", 0)
+        ev_uid = ev.get("uid")
         ev_comm = ev.get("comm", "")
         ev_path = ev.get("path", "")
 
+        alert: dict | None = None
         if ev_type == "execve" and (ev_path.startswith("/tmp/") or ev_path.startswith("/dev/shm/")):
             suspicious_pids.add(ev_pid)
-            alerts.append({
+            alert = {
                 "severity": "HIGH",
                 "reason": "execve from writable temp directory",
                 "pid": ev_pid,
                 "ppid": ev_ppid,
                 "comm": ev_comm,
                 "path": ev_path,
-            })
+            }
+            if ev.get("argv"):
+                alert["argv"] = ev["argv"]
         elif ev_type == "openat" and any(s in ev_path for s in SENSITIVE_PATHS):
             if _is_allowlisted(ev_comm, ev_path, active_allowlist):
                 continue
-            alerts.append({
+            alert = {
                 "severity": "MEDIUM",
                 "reason": "sensitive file access attempt",
                 "pid": ev_pid,
@@ -94,9 +100,9 @@ def analyze_security_events(
                 "comm": ev_comm,
                 "path": ev_path,
                 "errno": ret_to_errno_name(ev.get("ret", 0)),
-            })
+            }
         elif ev_type == "connect" and ev_pid in suspicious_pids:
-            alerts.append({
+            alert = {
                 "severity": "HIGH",
                 "reason": "outbound connect from temp-executed process",
                 "pid": ev_pid,
@@ -105,9 +111,111 @@ def analyze_security_events(
                 "family": ev.get("family", "ipv4"),
                 "daddr": ev.get("daddr"),
                 "dport": ev.get("dport"),
-            })
+            }
+        elif ev_type == "memfd_create":
+            alert = {
+                "severity": "HIGH",
+                "reason": "fileless execution attempt",
+                "pid": ev_pid,
+                "ppid": ev_ppid,
+                "comm": ev_comm,
+                "name": ev.get("name") or ev_path,
+            }
+        elif ev_type == "ptrace":
+            if _is_allowlisted(ev_comm, "ptrace", active_allowlist):
+                continue
+            alert = {
+                "severity": "HIGH",
+                "reason": "process tracing / injection attempt",
+                "pid": ev_pid,
+                "ppid": ev_ppid,
+                "comm": ev_comm,
+                "request": ev.get("request", 0),
+                "target_pid": ev.get("target_pid", 0),
+            }
+
+        if alert is not None:
+            if ev_uid is not None:
+                alert["uid"] = ev_uid
+            alerts.append(alert)
 
     return alerts, total_scanned
+
+
+def _alert_target(alert: dict) -> str:
+    """Return a concise target string for an alert."""
+    if alert.get("path"):
+        return str(alert["path"])
+    if alert.get("name"):
+        return str(alert["name"])
+    if "target_pid" in alert:
+        return f"pid:{alert['target_pid']}"
+    if alert.get("daddr") is not None:
+        return f"{alert.get('daddr')}:{alert.get('dport')}"
+    return ""
+
+
+def _init_db(db_path: Path | None = None) -> sqlite3.Connection:
+    """Open the SQLite alert history database and ensure schema exists."""
+    target_path = DB_PATH if db_path is None else db_path
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(target_path))
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS alerts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp TEXT NOT NULL,
+            severity TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            pid INTEGER NOT NULL,
+            ppid INTEGER NOT NULL,
+            uid INTEGER,
+            comm TEXT NOT NULL,
+            target TEXT,
+            argv TEXT,
+            payload_json TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_alerts_ts ON alerts(timestamp)")
+    conn.commit()
+    return conn
+
+
+def save_alerts(alerts: list[dict], db_path: Path | None = None) -> int:
+    """Persist new security_watch alerts to SQLite and return inserted row count."""
+    if not alerts:
+        return 0
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    rows = [
+        (
+            ts,
+            a.get("severity", "UNKNOWN"),
+            a.get("reason", ""),
+            int(a.get("pid", 0)),
+            int(a.get("ppid", 0)),
+            a.get("uid"),
+            a.get("comm", ""),
+            _alert_target(a),
+            a.get("argv"),
+            json.dumps(a),
+        )
+        for a in alerts
+    ]
+    conn = _init_db(db_path)
+    try:
+        conn.executemany(
+            """
+            INSERT INTO alerts (
+                timestamp, severity, reason, pid, ppid, uid, comm, target, argv, payload_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return len(rows)
 
 
 def ret_to_errno_name(ret: int) -> str:
@@ -337,6 +445,7 @@ def security_watch(
         max_events=max_events,
         allowlist=allowlist,
     )
+    save_alerts(alerts)
 
     result = {
         "duration_sec": duration_sec,
@@ -360,7 +469,7 @@ def security_watch(
                 "",
             ]
             for a in alerts:
-                target = a.get("path") or f"{a.get('daddr')}:{a.get('dport')}"
+                target = _alert_target(a)
                 lines.append(
                     f"- **[{a['severity']}]** `{a['comm']}` (pid `{a['pid']}`, ppid `{a['ppid']}`): {a['reason']} — `{target}`"
                 )
@@ -368,6 +477,58 @@ def security_watch(
         result["report_file"] = str(out_path)
 
     return result
+
+
+@mcp.tool()
+def query_alerts(
+    since_minutes: int = 60,
+    severity: str | None = None,
+    comm: str | None = None,
+    limit: int = 50,
+) -> dict:
+    """
+    Query persisted security_watch alerts from the local SQLite history (data/alerts.db)
+    without re-running eBPF.
+    """
+    since_minutes = max(1, since_minutes)
+    limit = max(1, min(limit, 500))
+    cutoff = (datetime.now(timezone.utc) - timedelta(minutes=since_minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    clauses = ["timestamp >= ?"]
+    params: list[object] = [cutoff]
+
+    if severity:
+        clauses.append("severity = ?")
+        params.append(severity.upper())
+    if comm:
+        clauses.append("comm = ?")
+        params.append(comm)
+
+    params.append(limit)
+    sql = f"SELECT id, timestamp, payload_json FROM alerts WHERE {' AND '.join(clauses)} ORDER BY id DESC LIMIT ?"
+
+    conn = _init_db()
+    try:
+        rows = conn.execute(sql, params).fetchall()
+    finally:
+        conn.close()
+
+    alerts = []
+    for row_id, ts, payload_json in rows:
+        item = {"id": row_id, "timestamp": ts}
+        try:
+            item.update(json.loads(payload_json))
+        except json.JSONDecodeError:
+            pass
+        alerts.append(item)
+
+    return {
+        "since_minutes": since_minutes,
+        "severity_filter": severity,
+        "comm_filter": comm,
+        "count": len(alerts),
+        "alerts": alerts,
+    }
 
 
 if __name__ == "__main__":

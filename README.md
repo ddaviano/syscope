@@ -7,8 +7,8 @@ A hybrid Linux syscall & eBPF observability agent built in C11 and Python, expos
 `syscope` combines two complementary tracing engines with a Python MCP server:
 
 - **Single-command `ptrace` tracer** (`engine/ptrace_tracer.c`): Traces a target command without `sudo`, emitting structured JSONL events for `openat`, `execve`, and syscall totals.
-- **System-wide eBPF CO-RE tracer** (`engine/ebpf/syscope.bpf.c` + `engine/ebpf/syscope_loader.c`): Attaches to kernel tracepoints for `openat`, `execve`, and IPv4/IPv6 `connect` via `libbpf` ring buffers, with kernel-space `--pid` and `--comm` filtering (`.rodata`) and `ppid` tracking.
-- **MCP Server** (`mcp_server/server.py`): Exposes `trace_command`, `trace_ebpf_errors`, and `security_watch` to AI clients with automatic `errno` translation, event aggregation, allowlist filtering, and JSON/Markdown report export.
+- **System-wide eBPF CO-RE tracer** (`engine/ebpf/syscope.bpf.c` + `engine/ebpf/syscope_loader.c`): Attaches to kernel tracepoints for `openat`, `execve` (with `argv` summary), IPv4/IPv6 `connect`, `ptrace`, and `memfd_create` via `libbpf` ring buffers, with kernel-space `--pid` and `--comm` filtering (`.rodata`), `ppid` tracking, and `uid` capture.
+- **MCP Server** (`mcp_server/server.py`): Exposes `trace_command`, `trace_ebpf_errors`, `security_watch`, and `query_alerts` to AI clients with automatic `errno` translation, event aggregation, allowlist filtering, SQLite alert history (`data/alerts.db`), and JSON/Markdown report export.
 
 ## Project Structure
 
@@ -30,8 +30,11 @@ syscope/
 └── README.md
 ```
 
-## Features (v0.4.0)
+## Features (v0.5.0)
 
+- **High-risk syscall detection (`ptrace` & `memfd_create`)**: Detects potential process injection/tracing (`sys_enter_ptrace` with `request` and `target_pid`) and fileless execution from RAM (`sys_enter_memfd_create` with `name`).
+- **`uid` & `argv` visibility**: Captures `uid` (`bpf_get_current_uid_gid()`) on all eBPF events and an `argv` summary (up to 128 bytes / first 4 arguments) on `execve`, surfaced in `security_watch` alert payloads.
+- **SQLite alert history (`data/alerts.db`)**: Automatically persists `security_watch` alerts using stdlib `sqlite3`, queryable via the new `query_alerts` MCP tool without re-running eBPF.
 - **Kernel-space `--comm` & `--pid` filtering**: Filters processes directly inside the eBPF program (`.rodata`) before events hit the ring buffer, reducing overhead.
 - **IPv4 & IPv6 `connect` tracing**: Captures outbound `AF_INET` and `AF_INET6` connection attempts (`family`, `daddr`, `dport`, `ret`).
 - **Parent PID (`ppid`) tracking**: Included in eBPF JSONL events and surfaced in `trace_ebpf_errors` (`execve_events`) and `security_watch` alerts.
@@ -121,9 +124,11 @@ sudo ./engine/ebpf/syscope_loader --pid 1234
 Example JSONL events emitted by `syscope_loader`:
 
 ```json
-{"event":"execve","pid":2001,"ppid":1000,"comm":"payload","path":"/tmp/payload"}
-{"event":"openat","pid":1002,"ppid":1000,"comm":"cat","path":"/etc/shadow","ret":-13}
-{"event":"connect","pid":2001,"ppid":1000,"comm":"payload","family":"ipv6","daddr":"2001:db8::1","dport":443,"ret":0}
+{"event":"execve","pid":2001,"ppid":1000,"uid":1000,"comm":"bash","path":"/tmp/payload","argv":"/tmp/payload -i"}
+{"event":"openat","pid":1002,"ppid":1000,"uid":1000,"comm":"cat","path":"/etc/shadow","ret":-13}
+{"event":"connect","pid":2001,"ppid":1000,"uid":1000,"comm":"payload","family":"ipv6","daddr":"2001:db8::1","dport":443,"ret":0}
+{"event":"ptrace","pid":3003,"ppid":3001,"uid":0,"comm":"injector","request":16,"target_pid":1234}
+{"event":"memfd_create","pid":3002,"ppid":3001,"uid":1000,"comm":"python3","name":"mem_payload"}
 ```
 
 ## MCP Tools Reference
@@ -144,9 +149,11 @@ Runs `syscope_loader --errors-only` for `duration_sec` (clamped to `1..15` secon
 - **Returns**: `total_raw_events`, `execve_events` (with `ppid` and `count`), `failed_opens`, and `failed_connects` (`family`, `daddr`, `dport`, `ret`, `errno`, `count`).
 
 ### `security_watch(duration_sec=5, comm=None, max_events=500, report_format=None, allowlist=None)`
-Monitors system-wide eBPF events for `duration_sec` (clamped to `1..15` seconds) and flags suspicious activity:
-- **HIGH** — `execve` from `/tmp/` or `/dev/shm/`.
+Monitors system-wide eBPF events for `duration_sec` (clamped to `1..15` seconds), persists any detected alerts to `data/alerts.db`, and flags suspicious activity:
+- **HIGH** — `execve` from `/tmp/` or `/dev/shm/` (includes `uid` and `argv` when available).
 - **HIGH** — Outbound IPv4/IPv6 `connect` from a PID previously seen executing from `/tmp/` or `/dev/shm/`.
+- **HIGH** — `memfd_create` (`fileless execution attempt`).
+- **HIGH** — `ptrace` by a non-allowlisted process (`process tracing / injection attempt`).
 - **MEDIUM** — `openat` matching `SENSITIVE_PATHS` (`/etc/shadow`, `/etc/gshadow`, `/.ssh/`, `/.gnupg/`, `/.aws/credentials`, `/.env`).
 
 Parameters:
@@ -154,7 +161,15 @@ Parameters:
 - **`comm`**: Optional kernel-space process name filter (`--comm`).
 - **`max_events`**: Maximum raw JSONL events to scan (default: `500`).
 - **`report_format`**: Set to `"json"` or `"md"` to export the result to `reports/security_watch_<timestamp>.<ext>` (returns `report_file`).
-- **`allowlist`**: List of `[comm, path_substring]` pairs to suppress expected sensitive-path accesses (`"*"` matches any `comm`). Defaults to `[["curl", "/.ssh/known_hosts"]]`; pass `[]` to disable allowlisting.
+- **`allowlist`**: List of `[comm, path_substring]` pairs to suppress expected sensitive-path or `ptrace` accesses (`"*"` matches any `comm`; for `ptrace`, `"ptrace"` is matched as the target). Defaults to `[["curl", "/.ssh/known_hosts"]]`; pass `[]` to disable allowlisting.
+
+### `query_alerts(since_minutes=60, severity=None, comm=None, limit=50)`
+Queries persisted `security_watch` alerts from `data/alerts.db` without re-running eBPF.
+- **`since_minutes`**: Lookback window in minutes (default: `60`, minimum: `1`).
+- **`severity`**: Optional severity filter (e.g. `"HIGH"`, `"MEDIUM"`).
+- **`comm`**: Optional process name filter (`comm`).
+- **`limit`**: Maximum number of alerts to return, newest first (default: `50`, range: `1..500`).
+- **Returns**: `since_minutes`, `severity_filter`, `comm_filter`, `count`, and `alerts`.
 
 ## MCP Client Configuration
 

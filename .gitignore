@@ -7,3 +7,4 @@ engine/ebpf/loader
 engine/ebpf/syscope_loader
 pyrightconfig.json
 reports/
+data/
