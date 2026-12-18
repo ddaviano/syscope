@@ -1,7 +1,7 @@
 CC := gcc
 BPF_CLANG := clang
 CFLAGS := -O2 -Wall -Wextra
-BPF_CFLAGS := -O2 -g -target bpf -D__TARGET_ARCH_x86 -I engine/ebpf
+BPF_CFLAGS := -O2 -g -target bpf -D__TARGET_ARCH_x86 -I engine/ebpf -Wno-missing-declarations
 BPF_LIBS := -lbpf -lelf -lz
 
 .PHONY: all clean setcap

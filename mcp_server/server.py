@@ -23,6 +23,93 @@ SENSITIVE_PATHS = (
     "/.env",
 )
 
+# Format: (comm, path_substring). Set comm to "*" to match any process.
+ALLOWLIST: list[tuple[str, str]] = [
+    ("curl", "/.ssh/known_hosts"),
+]
+
+
+def _is_allowlisted(
+    comm: str,
+    path: str,
+    rules: list[tuple[str, str]] | list[list[str]],
+) -> bool:
+    """Return True if (comm, path) matches any (rule_comm, rule_path) allowlist entry."""
+    for entry in rules:
+        if len(entry) != 2:
+            continue
+        rule_comm, rule_path = entry
+        if (rule_comm == "*" or rule_comm == comm) and rule_path in path:
+            return True
+    return False
+
+
+def analyze_security_events(
+    lines: list[str],
+    max_events: int = 500,
+    allowlist: list[tuple[str, str]] | list[list[str]] | None = None,
+) -> tuple[list[dict], int]:
+    """Parse JSONL eBPF events and return (alerts, total_scanned) applying allowlist."""
+    active_allowlist = ALLOWLIST if allowlist is None else allowlist
+    alerts: list[dict] = []
+    suspicious_pids: set[int] = set()
+    total_scanned = 0
+
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+
+        if total_scanned >= max_events:
+            break
+        total_scanned += 1
+
+        ev_type = ev.get("event")
+        ev_pid = ev.get("pid", 0)
+        ev_ppid = ev.get("ppid", 0)
+        ev_comm = ev.get("comm", "")
+        ev_path = ev.get("path", "")
+
+        if ev_type == "execve" and (ev_path.startswith("/tmp/") or ev_path.startswith("/dev/shm/")):
+            suspicious_pids.add(ev_pid)
+            alerts.append({
+                "severity": "HIGH",
+                "reason": "execve from writable temp directory",
+                "pid": ev_pid,
+                "ppid": ev_ppid,
+                "comm": ev_comm,
+                "path": ev_path,
+            })
+        elif ev_type == "openat" and any(s in ev_path for s in SENSITIVE_PATHS):
+            if _is_allowlisted(ev_comm, ev_path, active_allowlist):
+                continue
+            alerts.append({
+                "severity": "MEDIUM",
+                "reason": "sensitive file access attempt",
+                "pid": ev_pid,
+                "ppid": ev_ppid,
+                "comm": ev_comm,
+                "path": ev_path,
+                "errno": ret_to_errno_name(ev.get("ret", 0)),
+            })
+        elif ev_type == "connect" and ev_pid in suspicious_pids:
+            alerts.append({
+                "severity": "HIGH",
+                "reason": "outbound connect from temp-executed process",
+                "pid": ev_pid,
+                "ppid": ev_ppid,
+                "comm": ev_comm,
+                "family": ev.get("family", "ipv4"),
+                "daddr": ev.get("daddr"),
+                "dport": ev.get("dport"),
+            })
+
+    return alerts, total_scanned
+
 
 def ret_to_errno_name(ret: int) -> str:
     if ret >= 0:
@@ -210,11 +297,13 @@ def security_watch(
     comm: str | None = None,
     max_events: int = 500,
     report_format: str | None = None,
+    allowlist: list[list[str]] | None = None,
 ) -> dict:
     """
     Memantau aktivitas mencurigakan via eBPF selama duration_sec detik:
     akses file sensitif (/etc/shadow, ~/.ssh/, .env, dll.) dan eksekusi/koneksi
-    IPv4/IPv6 dari /tmp atau /dev/shm. Opsional ekspor laporan ke JSON atau Markdown.
+    IPv4/IPv6 dari /tmp atau /dev/shm. Opsional filter allowlist (default: ALLOWLIST)
+    serta ekspor laporan ke JSON atau Markdown.
     """
     if not EBPF_BIN.exists():
         return {"error": f"Binary eBPF loader tidak ditemukan di {EBPF_BIN}"}
@@ -244,60 +333,11 @@ def security_watch(
             "stderr": stderr.strip(),
         }
 
-    alerts = []
-    suspicious_pids: set[int] = set()
-    total_scanned = 0
-
-    for line in stdout.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            ev = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-
-        if total_scanned >= max_events:
-            break
-        total_scanned += 1
-
-        ev_type = ev.get("event")
-        ev_pid = ev.get("pid", 0)
-        ev_ppid = ev.get("ppid", 0)
-        ev_comm = ev.get("comm", "")
-        ev_path = ev.get("path", "")
-
-        if ev_type == "execve" and (ev_path.startswith("/tmp/") or ev_path.startswith("/dev/shm/")):
-            suspicious_pids.add(ev_pid)
-            alerts.append({
-                "severity": "HIGH",
-                "reason": "execve from writable temp directory",
-                "pid": ev_pid,
-                "ppid": ev_ppid,
-                "comm": ev_comm,
-                "path": ev_path,
-            })
-        elif ev_type == "openat" and any(s in ev_path for s in SENSITIVE_PATHS):
-            alerts.append({
-                "severity": "MEDIUM",
-                "reason": "sensitive file access attempt",
-                "pid": ev_pid,
-                "ppid": ev_ppid,
-                "comm": ev_comm,
-                "path": ev_path,
-                "errno": ret_to_errno_name(ev.get("ret", 0)),
-            })
-        elif ev_type == "connect" and ev_pid in suspicious_pids:
-            alerts.append({
-                "severity": "HIGH",
-                "reason": "outbound connect from temp-executed process",
-                "pid": ev_pid,
-                "ppid": ev_ppid,
-                "comm": ev_comm,
-                "family": ev.get("family", "ipv4"),
-                "daddr": ev.get("daddr"),
-                "dport": ev.get("dport"),
-            })
+    alerts, total_scanned = analyze_security_events(
+        stdout.splitlines(),
+        max_events=max_events,
+        allowlist=allowlist,
+    )
 
     result = {
         "duration_sec": duration_sec,
