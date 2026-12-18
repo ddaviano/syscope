@@ -15,7 +15,7 @@ struct event {
 };
 
 static volatile sig_atomic_t running = 1;
-static uint32_t filter_pid = 0;   /* 0 = semua PID */
+static uint32_t filter_pid = 0;
 static int filter_errors_only = 0;
 
 static void handle_sigint(int sig) {
@@ -69,7 +69,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--errors-only") == 0) {
             filter_errors_only = 1;
         } else {
-            fprintf(stderr, "Penggunaan: %s [--pid <pid>] [--errors-only]\n", argv[0]);
+            fprintf(stderr, "Usage: %s [--pid <pid>] [--errors-only]\n", argv[0]);
             return 1;
         }
     }
@@ -85,42 +85,42 @@ int main(int argc, char **argv) {
 
     obj = bpf_object__open_file("engine/ebpf/openat.bpf.o", NULL);
     if (!obj) {
-        fprintf(stderr, "Gagal membuka engine/ebpf/openat.bpf.o\n");
+        fprintf(stderr, "Failed to open engine/ebpf/openat.bpf.o\n");
         return 1;
     }
 
     if (bpf_object__load(obj)) {
-        fprintf(stderr, "Gagal memuat eBPF object ke kernel\n");
+        fprintf(stderr, "Failed to load eBPF object into kernel\n");
         goto cleanup;
     }
 
     prog_enter = bpf_object__find_program_by_name(obj, "handle_openat_enter");
     prog_exit = bpf_object__find_program_by_name(obj, "handle_openat_exit");
     if (!prog_enter || !prog_exit) {
-        fprintf(stderr, "Program enter/exit tidak ditemukan\n");
+        fprintf(stderr, "Enter/exit program not found\n");
         goto cleanup;
     }
 
     link_enter = bpf_program__attach(prog_enter);
     link_exit = bpf_program__attach(prog_exit);
     if (!link_enter || !link_exit) {
-        fprintf(stderr, "Gagal attach ke tracepoint sys_enter/exit_openat\n");
+        fprintf(stderr, "Failed to attach to tracepoint sys_enter/exit_openat\n");
         goto cleanup;
     }
 
     map_fd = bpf_object__find_map_fd_by_name(obj, "rb");
     if (map_fd < 0) {
-        fprintf(stderr, "Map ringbuf 'rb' tidak ditemukan\n");
+        fprintf(stderr, "Ringbuf map 'rb' not found\n");
         goto cleanup;
     }
 
     rb = ring_buffer__new(map_fd, handle_event, NULL, NULL);
     if (!rb) {
-        fprintf(stderr, "Gagal membuat ring buffer\n");
+        fprintf(stderr, "Failed to create ring buffer\n");
         goto cleanup;
     }
 
-    fprintf(stderr, "[syscope-ebpf] Aktif (pid=%u, errors_only=%d). Ctrl+C untuk berhenti...\n",
+    fprintf(stderr, "[syscope-ebpf] Active (pid=%u, errors_only=%d). Ctrl+C to stop...\n",
             filter_pid, filter_errors_only);
 
     while (running) {

@@ -22,7 +22,7 @@ struct event {
     __s64 ret;
     char comm[16];
     char path[MAX_PATH_LEN];
-    __u8 daddr[16]; // IPv4 di 4 byte pertama, IPv6 penuh 16 byte
+    __u8 daddr[16];
 };
 
 struct {
@@ -60,7 +60,6 @@ static __always_inline __u32 get_ppid(void) {
     return BPF_CORE_READ(task, real_parent, tgid);
 }
 
-/* ---------- openat ---------- */
 SEC("tracepoint/syscalls/sys_enter_openat")
 int handle_enter_openat(struct trace_event_raw_sys_enter *ctx) {
     __u64 pid_tgid = bpf_get_current_pid_tgid();
@@ -99,7 +98,6 @@ int handle_exit_openat(struct trace_event_raw_sys_exit *ctx) {
     return 0;
 }
 
-/* ---------- execve ---------- */
 SEC("tracepoint/syscalls/sys_enter_execve")
 int handle_enter_execve(struct trace_event_raw_sys_enter *ctx) {
     __u32 pid = bpf_get_current_pid_tgid() >> 32;
@@ -124,7 +122,6 @@ int handle_enter_execve(struct trace_event_raw_sys_enter *ctx) {
     return 0;
 }
 
-/* ---------- connect (IPv4 & IPv6) ---------- */
 SEC("tracepoint/syscalls/sys_enter_connect")
 int handle_enter_connect(struct trace_event_raw_sys_enter *ctx) {
     __u64 pid_tgid = bpf_get_current_pid_tgid();

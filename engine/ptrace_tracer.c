@@ -50,7 +50,7 @@ static void print_json_escaped(const char *s) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "Penggunaan: %s <program> [argumen...]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <program> [args...]\n", argv[0]);
         return 1;
     }
 

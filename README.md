@@ -41,10 +41,10 @@ chmod 700 engine/ebpf/syscope_loader
 
 ## MCP Client Configuration
 
-Ganti `/path/to/syscope` dengan lokasi folder proyek di mesin kamu.
+Replace `/path/to/syscope` with the project folder location on your machine.
 
 ### 1. Gemini CLI
-Tambahkan ke `~/.gemini/settings.json`:
+Add to `~/.gemini/settings.json`:
 
 ```json
 {
@@ -58,7 +58,7 @@ Tambahkan ke `~/.gemini/settings.json`:
 ```
 
 ### 2. Claude Desktop
-Tambahkan ke `~/.config/Claude/claude_desktop_config.json` (Linux) atau `claude_desktop_config.json` di direktori konfigurasi Claude Desktop:
+Add to `~/.config/Claude/claude_desktop_config.json` (Linux) or `claude_desktop_config.json` in your Claude Desktop configuration directory:
 
 ```json
 {
@@ -72,7 +72,7 @@ Tambahkan ke `~/.config/Claude/claude_desktop_config.json` (Linux) atau `claude_
 ```
 
 ### 3. Cursor
-Tambahkan ke `~/.cursor/mcp.json` (atau `.cursor/mcp.json` di dalam proyek):
+Add to `~/.cursor/mcp.json` (or `.cursor/mcp.json` inside the project):
 
 ```json
 {
@@ -86,7 +86,7 @@ Tambahkan ke `~/.cursor/mcp.json` (atau `.cursor/mcp.json` di dalam proyek):
 ```
 
 ### 4. VS Code (MCP / GitHub Copilot)
-Tambahkan ke `.vscode/mcp.json`:
+Add to `.vscode/mcp.json`:
 
 ```json
 {

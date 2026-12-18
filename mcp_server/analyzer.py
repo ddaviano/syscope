@@ -38,7 +38,7 @@ def trace_command(cmd: list[str]) -> dict:
 if __name__ == "__main__":
     target = sys.argv[1:]
     if not target:
-        print("Penggunaan: python3 mcp_server/analyzer.py <program> [argumen...]", file=sys.stderr)
+        print("Usage: python3 mcp_server/analyzer.py <program> [args...]", file=sys.stderr)
         sys.exit(1)
 
     report = trace_command(target)

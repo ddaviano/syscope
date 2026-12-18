@@ -124,7 +124,7 @@ int main(int argc, char **argv) {
 
     struct bpf_object *obj = bpf_object__open_file("engine/ebpf/syscope.bpf.o", NULL);
     if (!obj) {
-        fprintf(stderr, "Gagal membuka engine/ebpf/syscope.bpf.o\n");
+        fprintf(stderr, "Failed to open engine/ebpf/syscope.bpf.o\n");
         return 1;
     }
 
@@ -134,7 +134,7 @@ int main(int argc, char **argv) {
     }
 
     if (bpf_object__load(obj)) {
-        fprintf(stderr, "Gagal load BPF object ke kernel\n");
+        fprintf(stderr, "Failed to load BPF object into kernel\n");
         bpf_object__close(obj);
         return 1;
     }
@@ -147,7 +147,7 @@ int main(int argc, char **argv) {
             break;
         struct bpf_link *link = bpf_program__attach(prog);
         if (!link) {
-            fprintf(stderr, "Gagal attach program: %s\n", bpf_program__name(prog));
+            fprintf(stderr, "Failed to attach program: %s\n", bpf_program__name(prog));
             goto cleanup;
         }
         links[nlinks++] = link;
@@ -155,13 +155,13 @@ int main(int argc, char **argv) {
 
     int rb_fd = bpf_object__find_map_fd_by_name(obj, "rb");
     if (rb_fd < 0) {
-        fprintf(stderr, "Map 'rb' tidak ditemukan\n");
+        fprintf(stderr, "Map 'rb' not found\n");
         goto cleanup;
     }
 
     struct ring_buffer *rb = ring_buffer__new(rb_fd, handle_event, NULL, NULL);
     if (!rb) {
-        fprintf(stderr, "Gagal membuat ring buffer\n");
+        fprintf(stderr, "Failed to create ring buffer\n");
         goto cleanup;
     }
 

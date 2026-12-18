@@ -23,7 +23,6 @@ SENSITIVE_PATHS = (
     "/.env",
 )
 
-# Format: (comm, path_substring). Set comm to "*" to match any process.
 ALLOWLIST: list[tuple[str, str]] = [
     ("curl", "/.ssh/known_hosts"),
 ]
@@ -121,14 +120,14 @@ def ret_to_errno_name(ret: int) -> str:
 @mcp.tool()
 def trace_command(command: list[str], ignore_locale: bool = True) -> dict:
     """
-    Menjalankan sebuah perintah di bawah engine/ptrace_tracer (C11)
-    dan mengembalikan ringkasan system call serta file yang gagal dibuka (openat).
+    Run a command under engine/ptrace_tracer (C11)
+    and return a summary of system calls and failed file opens (openat).
     """
     if not command:
-        return {"error": "command tidak boleh kosong"}
+        return {"error": "command cannot be empty"}
 
     if not TRACER_BIN.exists():
-        return {"error": f"Binary tracer tidak ditemukan di {TRACER_BIN}"}
+        return {"error": f"Tracer binary not found at {TRACER_BIN}"}
 
     proc = subprocess.run(
         [str(TRACER_BIN), *command],
@@ -185,12 +184,12 @@ def trace_ebpf_errors(
     ignore_locale: bool = True,
 ) -> dict:
     """
-    Menyadap event execve serta error openat & connect (IPv4/IPv6, ret < 0)
-    menggunakan eBPF (syscope_loader) selama duration_sec detik, dengan filter
-    opsional --pid atau --comm (kernel-space), lalu mengagregasinya berdasarkan count.
+    Trace execve events as well as openat & connect errors (IPv4/IPv6, ret < 0)
+    using eBPF (syscope_loader) for duration_sec seconds, with optional
+    --pid or --comm (kernel-space) filtering, then aggregate them by count.
     """
     if not EBPF_BIN.exists():
-        return {"error": f"Binary eBPF loader tidak ditemukan di {EBPF_BIN}"}
+        return {"error": f"eBPF loader binary not found at {EBPF_BIN}"}
 
     duration_sec = max(1, min(duration_sec, 15))
     cmd = ["sudo", "-n", str(EBPF_BIN), "--errors-only"]
@@ -215,7 +214,7 @@ def trace_ebpf_errors(
 
     if proc.returncode not in (0, -signal.SIGINT) and stderr.strip():
         return {
-            "error": "Gagal menjalankan syscope_loader via sudo -n. Jalankan `sudo -v` terlebih dahulu.",
+            "error": "Failed to run syscope_loader via sudo -n. Run `sudo -v` first.",
             "stderr": stderr.strip(),
         }
 
@@ -300,13 +299,13 @@ def security_watch(
     allowlist: list[list[str]] | None = None,
 ) -> dict:
     """
-    Memantau aktivitas mencurigakan via eBPF selama duration_sec detik:
-    akses file sensitif (/etc/shadow, ~/.ssh/, .env, dll.) dan eksekusi/koneksi
-    IPv4/IPv6 dari /tmp atau /dev/shm. Opsional filter allowlist (default: ALLOWLIST)
-    serta ekspor laporan ke JSON atau Markdown.
+    Monitor suspicious activity via eBPF for duration_sec seconds:
+    sensitive file access (/etc/shadow, ~/.ssh/, .env, etc.) and execution/connections
+    (IPv4/IPv6) from /tmp or /dev/shm. Supports optional allowlist filtering (default: ALLOWLIST)
+    and exporting reports to JSON or Markdown.
     """
     if not EBPF_BIN.exists():
-        return {"error": f"Binary eBPF loader tidak ditemukan di {EBPF_BIN}"}
+        return {"error": f"eBPF loader binary not found at {EBPF_BIN}"}
 
     duration_sec = max(1, min(duration_sec, 15))
     cmd = ["sudo", "-n", str(EBPF_BIN)]
@@ -329,7 +328,7 @@ def security_watch(
 
     if proc.returncode not in (0, -signal.SIGINT) and stderr.strip():
         return {
-            "error": "Gagal menjalankan syscope_loader via sudo -n. Jalankan `sudo -v` terlebih dahulu.",
+            "error": "Failed to run syscope_loader via sudo -n. Run `sudo -v` first.",
             "stderr": stderr.strip(),
         }
 

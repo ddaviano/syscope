@@ -15,7 +15,7 @@ if str(ROOT_DIR) not in sys.path:
 def _ensure_mcp_stub() -> None:
     """Provide a lightweight MCPServer stub when `mcp` is not installed."""
     try:
-        import mcp.server.mcpserver  # noqa: F401
+        import mcp.server.mcpserver
         return
     except ModuleNotFoundError:
         pass
@@ -45,7 +45,7 @@ def _ensure_mcp_stub() -> None:
 
 _ensure_mcp_stub()
 
-from mcp_server import server  # noqa: E402
+from mcp_server import server
 
 
 MOCK_JSONL_EVENTS = "\n".join([
