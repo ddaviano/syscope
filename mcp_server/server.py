@@ -13,6 +13,15 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 TRACER_BIN = ROOT_DIR / "engine" / "ptrace_tracer"
 EBPF_BIN = ROOT_DIR / "engine" / "ebpf" / "syscope_loader"
 
+SENSITIVE_PATHS = (
+    "/etc/shadow",
+    "/etc/gshadow",
+    "/.ssh/",
+    "/.gnupg/",
+    "/.aws/credentials",
+    "/.env",
+)
+
 def ret_to_errno_name(ret: int) -> str:
     if ret >= 0:
         return "OK"
@@ -79,13 +88,15 @@ def trace_command(command: list[str], ignore_locale: bool = True) -> dict:
 @mcp.tool()
 def trace_ebpf_errors(
     pid: int | None = None,
+    comm: str | None = None,
     duration_sec: int = 3,
     max_events: int = 200,
     ignore_locale: bool = True,
 ) -> dict:
     """
     Menyadap event execve serta error openat & connect (ret < 0) menggunakan eBPF
-    (syscope_loader) selama duration_sec detik, lalu mengagregasinya berdasarkan count.
+    (syscope_loader) selama duration_sec detik, dengan filter opsional --pid atau --comm,
+    lalu mengagregasinya berdasarkan count.
     """
     if not EBPF_BIN.exists():
         return {"error": f"Binary eBPF loader tidak ditemukan di {EBPF_BIN}"}
@@ -94,6 +105,8 @@ def trace_ebpf_errors(
     cmd = [str(EBPF_BIN), "--errors-only"]
     if pid is not None and pid > 0:
         cmd.extend(["--pid", str(pid)])
+    if comm:
+        cmd.extend(["--comm", comm])
 
     proc = subprocess.Popen(
         cmd,
@@ -130,20 +143,20 @@ def trace_ebpf_errors(
             continue
 
         event_type = ev.get("event")
-        comm = ev.get("comm", "")
+        ev_comm = ev.get("comm", "")
 
         if event_type == "openat":
             path = ev.get("path", "")
             if ignore_locale and "/usr/share/locale/" in path:
                 continue
             ret = ev.get("ret", 0)
-            open_counts[(comm, path, ret, ret_to_errno_name(ret))] += 1
+            open_counts[(ev_comm, path, ret, ret_to_errno_name(ret))] += 1
         elif event_type == "execve":
-            execve_counts[(comm, ev.get("path", ""))] += 1
+            execve_counts[(ev_comm, ev.get("path", ""))] += 1
         elif event_type == "connect":
             ret = ev.get("ret", 0)
             connect_counts[(
-                comm,
+                ev_comm,
                 ev.get("daddr", ""),
                 ev.get("dport", 0),
                 ret,
@@ -156,34 +169,120 @@ def trace_ebpf_errors(
         if total_raw >= max_events:
             break
 
-    execve_events = [
-        {"comm": comm, "path": path, "count": count}
-        for (comm, path), count in execve_counts.most_common()
-    ]
-    failed_opens = [
-        {"comm": comm, "path": path, "ret": ret, "errno": err_name, "count": count}
-        for (comm, path, ret, err_name), count in open_counts.most_common()
-    ]
-    failed_connects = [
-        {
-            "comm": comm,
-            "daddr": daddr,
-            "dport": dport,
-            "ret": ret,
-            "errno": err_name,
-            "count": count,
-        }
-        for (comm, daddr, dport, ret, err_name), count in connect_counts.most_common()
-    ]
-
     return {
         "pid_filter": pid,
+        "comm_filter": comm,
         "duration_sec": duration_sec,
         "ignore_locale": ignore_locale,
         "total_raw_events": total_raw,
-        "execve_events": execve_events,
-        "failed_opens": failed_opens,
-        "failed_connects": failed_connects,
+        "execve_events": [
+            {"comm": c, "path": p, "count": cnt}
+            for (c, p), cnt in execve_counts.most_common()
+        ],
+        "failed_opens": [
+            {"comm": c, "path": p, "ret": r, "errno": en, "count": cnt}
+            for (c, p, r, en), cnt in open_counts.most_common()
+        ],
+        "failed_connects": [
+            {"comm": c, "daddr": daddr, "dport": dport, "ret": r, "errno": en, "count": cnt}
+            for (c, daddr, dport, r, en), cnt in connect_counts.most_common()
+        ],
+    }
+
+@mcp.tool()
+def security_watch(
+    duration_sec: int = 5,
+    comm: str | None = None,
+    max_events: int = 500,
+) -> dict:
+    """
+    Memantau aktivitas mencurigakan via eBPF selama duration_sec detik:
+    akses file sensitif (/etc/shadow, ~/.ssh/, .env, dll.) dan eksekusi binary dari /tmp atau /dev/shm.
+    """
+    if not EBPF_BIN.exists():
+        return {"error": f"Binary eBPF loader tidak ditemukan di {EBPF_BIN}"}
+
+    duration_sec = max(1, min(duration_sec, 15))
+    cmd = [str(EBPF_BIN)]
+    if comm:
+        cmd.extend(["--comm", comm])
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=str(ROOT_DIR),
+    )
+
+    time.sleep(duration_sec)
+    if proc.poll() is None:
+        proc.send_signal(signal.SIGINT)
+
+    stdout, stderr = proc.communicate(timeout=5)
+
+    if proc.returncode not in (0, -signal.SIGINT) and stderr.strip():
+        return {
+            "error": "Gagal menjalankan syscope_loader. Pastikan sudah diberi CAP_BPF (make setcap) atau jalankan dengan sudo.",
+            "stderr": stderr.strip(),
+        }
+
+    alerts = []
+    suspicious_pids: set[int] = set()
+    total_scanned = 0
+
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+
+        total_scanned += 1
+        if total_scanned > max_events:
+            break
+
+        ev_type = ev.get("event")
+        ev_pid = ev.get("pid", 0)
+        ev_comm = ev.get("comm", "")
+        ev_path = ev.get("path", "")
+
+        if ev_type == "execve" and (ev_path.startswith("/tmp/") or ev_path.startswith("/dev/shm/")):
+            suspicious_pids.add(ev_pid)
+            alerts.append({
+                "severity": "HIGH",
+                "reason": "execve from writable temp directory",
+                "pid": ev_pid,
+                "comm": ev_comm,
+                "path": ev_path,
+            })
+        elif ev_type == "openat" and any(s in ev_path for s in SENSITIVE_PATHS):
+            alerts.append({
+                "severity": "MEDIUM",
+                "reason": "sensitive file access attempt",
+                "pid": ev_pid,
+                "comm": ev_comm,
+                "path": ev_path,
+                "errno": ret_to_errno_name(ev.get("ret", 0)),
+            })
+        elif ev_type == "connect" and ev_pid in suspicious_pids:
+            alerts.append({
+                "severity": "HIGH",
+                "reason": "outbound connect from temp-executed process",
+                "pid": ev_pid,
+                "comm": ev_comm,
+                "daddr": ev.get("daddr"),
+                "dport": ev.get("dport"),
+            })
+
+    return {
+        "duration_sec": duration_sec,
+        "comm_filter": comm,
+        "total_scanned": total_scanned,
+        "alert_count": len(alerts),
+        "alerts": alerts,
     }
 
 if __name__ == "__main__":

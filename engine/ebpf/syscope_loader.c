@@ -28,6 +28,7 @@ struct event {
 
 static volatile sig_atomic_t exiting = 0;
 static bool errors_only = false;
+static const char *target_comm = NULL;
 
 static void sig_handler(int sig) {
     (void)sig;
@@ -60,6 +61,9 @@ static int handle_event(void *ctx, void *data, size_t data_sz) {
         return 0;
 
     const struct event *e = (const struct event *)data;
+
+    if (target_comm && strcmp(e->comm, target_comm) != 0)
+        return 0;
 
     if (errors_only && e->type != EVENT_EXECVE && e->ret >= 0)
         return 0;
@@ -106,6 +110,8 @@ int main(int argc, char **argv) {
             errors_only = true;
         } else if (strcmp(argv[i], "--pid") == 0 && i + 1 < argc) {
             target_pid = (__u32)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--comm") == 0 && i + 1 < argc) {
+            target_comm = argv[++i];
         }
     }
 
@@ -118,7 +124,6 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    /* Set filter target_pid di .rodata sebelum load jika diminta */
     if (target_pid > 0) {
         struct bpf_map *rodata = bpf_object__find_map_by_name(obj, ".rodata");
         if (rodata) {
@@ -133,7 +138,6 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    /* Attach semua program tracepoint di dalam syscope.bpf.o */
     struct bpf_link *links[8];
     int nlinks = 0;
     struct bpf_program *prog;
