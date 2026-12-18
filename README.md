@@ -21,15 +21,62 @@ make setcap
 chmod 700 engine/ebpf/syscope_loader
 ```
 
-## MCP Client Configuration (Gemini CLI)
-Add to `~/.gemini/settings.json`:
+## MCP Client Configuration
+
+Ganti `/path/to/syscope` dengan lokasi folder proyek di mesin kamu.
+
+### 1. Gemini CLI
+Tambahkan ke `~/.gemini/settings.json`:
 
 ```json
 {
   "mcpServers": {
     "syscope": {
-      "command": "/home/matcha/vscode/syscope/.venv/bin/python",
-      "args": ["/home/matcha/vscode/syscope/mcp_server/server.py"]
+      "command": "/path/to/syscope/.venv/bin/python",
+      "args": ["/path/to/syscope/mcp_server/server.py"]
+    }
+  }
+}
+```
+
+### 2. Claude Desktop
+Tambahkan ke `~/.config/Claude/claude_desktop_config.json` (Linux) atau `claude_desktop_config.json` di direktori konfigurasi Claude Desktop:
+
+```json
+{
+  "mcpServers": {
+    "syscope": {
+      "command": "/path/to/syscope/.venv/bin/python",
+      "args": ["/path/to/syscope/mcp_server/server.py"]
+    }
+  }
+}
+```
+
+### 3. Cursor
+Tambahkan ke `~/.cursor/mcp.json` (atau `.cursor/mcp.json` di dalam proyek):
+
+```json
+{
+  "mcpServers": {
+    "syscope": {
+      "command": "/path/to/syscope/.venv/bin/python",
+      "args": ["/path/to/syscope/mcp_server/server.py"]
+    }
+  }
+}
+```
+
+### 4. VS Code (MCP / GitHub Copilot)
+Tambahkan ke `.vscode/mcp.json`:
+
+```json
+{
+  "servers": {
+    "syscope": {
+      "type": "stdio",
+      "command": "/path/to/syscope/.venv/bin/python",
+      "args": ["/path/to/syscope/mcp_server/server.py"]
     }
   }
 }
