@@ -262,3 +262,7 @@ Add to `.vscode/mcp.json`:
 - **`Failed to run syscope_loader via sudo -n. Run sudo -v first.`** — The MCP server runs `syscope_loader` non-interactively with `sudo -n`. Run `sudo -v` in your terminal before starting or invoking eBPF tools.
 - **`syscope_loader` exits with code `1` on attach** — Verify that your kernel exposes BTF at `/sys/kernel/btf/vmlinux` and that you have root / `CAP_BPF` privileges.
 - **`Tracer binary not found` / `eBPF loader binary not found`** — Run `make` from the repository root to build all C and eBPF binaries.
+
+## LICENSE
+
+MIT.
